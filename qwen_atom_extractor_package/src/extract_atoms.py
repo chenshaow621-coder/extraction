@@ -3,7 +3,7 @@ import hashlib
 import json
 import time
 import sys
-from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeoutError
+from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeoutError, as_completed
 from pathlib import Path
 from typing import Callable, Iterable
 
@@ -464,6 +464,46 @@ def run_with_optional_timeout(
             raise TimeoutError(f"chunk extraction timed out after {timeout_seconds} seconds") from exc
 
 
+def build_chunk_error_row(
+    *,
+    rows_seen: int,
+    source_document: str,
+    source_file: str,
+    document_hash: str,
+    chunk_index: int,
+    chunk_hash: str,
+    content_original: str,
+    chunk_meta: dict[str, object],
+    exc: Exception,
+) -> dict[str, object]:
+    return build_empty_atom_row(
+        atom_id=f"ERR-{rows_seen + 1:05d}",
+        source_document=source_document,
+        source_file=source_file,
+        document_hash=document_hash,
+        chunk_index=chunk_index,
+        chunk_hash=chunk_hash,
+        content_original=content_original,
+        structure_level=str(chunk_meta.get("structure_level", "") or ""),
+        structure_path=str(chunk_meta.get("structure_path", "") or ""),
+        chapter_title=str(chunk_meta.get("chapter_title", "") or ""),
+        section_title=str(chunk_meta.get("section_title", "") or ""),
+        article_reference=str(chunk_meta.get("article_reference", "") or ""),
+        clause_index=str(chunk_meta.get("clause_index", "") or ""),
+        item_index=str(chunk_meta.get("item_index", "") or ""),
+        extraction_status="error",
+        error=f"{type(exc).__name__}: {exc}",
+    )
+
+
+def summarize_statuses(batch_rows: list[dict[str, object]]) -> dict[str, int]:
+    status_summary: dict[str, int] = {}
+    for row in batch_rows:
+        status = str(row.get("extraction_status", "") or "")
+        status_summary[status] = status_summary.get(status, 0) + 1
+    return status_summary
+
+
 def extract_documents(
     *,
     documents: list[Path],
@@ -471,6 +511,7 @@ def extract_documents(
     model: str | None = None,
     max_chunks_per_doc: int = 0,
     max_new_chunks: int = 0,
+    max_workers: int = 1,
     max_retries: int = 3,
     request_timeout: int = 600,
     chunk_timeout: float = 0,
@@ -497,6 +538,8 @@ def extract_documents(
     global_counter = 1
     completed_chunk_keys = completed_chunk_keys or set()
     attempted_new_chunks = 0
+    worker_count = max(1, int(max_workers or 1))
+    emitted_row_count = count_jsonl_rows(output_path) if stream_jsonl and output_path else 0
 
     for document in documents:
         source_document = normalize_source_document(document)
@@ -520,6 +563,8 @@ def extract_documents(
         if max_chunks_per_doc and max_chunks_per_doc > 0:
             deduped_chunk_records = deduped_chunk_records[:max_chunks_per_doc]
 
+        document_tasks: list[dict[str, object]] = []
+        stop_after_document = False
         for chunk_index, chunk_record in enumerate(deduped_chunk_records, start=1):
             chunk = str(chunk_record.get("content", "") or "")
             chunk_hash = str(chunk_record.get("chunk_hash", "") or sha256_text(chunk))
@@ -527,17 +572,19 @@ def extract_documents(
             if chunk_key in completed_chunk_keys:
                 continue
             if max_new_chunks and attempted_new_chunks >= max_new_chunks:
-                return rows
+                stop_after_document = True
+                break
             print(
                 f"[chunk] start document={source_file} chunk={chunk_index}/{len(deduped_chunk_records)}",
                 flush=True,
             )
+            attempted_new_chunks += 1
             chunk_started_at = time.monotonic()
-            batch_rows: list[dict[str, object]] = []
             if dry_run:
+                batch_rows: list[dict[str, object]] = []
                 batch_rows.append(
                     build_empty_atom_row(
-                        atom_id=f"DRY-{len(rows) + 1:05d}",
+                        atom_id=f"DRY-{emitted_row_count + 1:05d}",
                         source_document=source_document,
                         source_file=source_file,
                         document_hash=document_hash,
@@ -559,6 +606,7 @@ def extract_documents(
                     completed_chunk_keys.add(chunk_key)
                 else:
                     rows.extend(batch_rows)
+                emitted_row_count += len(batch_rows)
                 elapsed = time.monotonic() - chunk_started_at
                 print(
                     f"[chunk] done document={source_file} chunk={chunk_index}/{len(deduped_chunk_records)} "
@@ -567,41 +615,92 @@ def extract_documents(
                 )
                 continue
 
-            try:
-                def run_model_extraction() -> list[dict[str, object]]:
-                    nonlocal global_counter
-                    if extraction_mode == "direct":
-                        direct_rows = direct_extractor(
-                            chunk,
-                            source_file,
-                            model=model,
-                            max_retries=max_retries,
-                            request_timeout=request_timeout,
-                            api_config=api_config,
-                        )
-                        for direct_row in direct_rows:
-                            direct_row.setdefault("atom_id", f"DIRECT-{global_counter:05d}")
-                            global_counter += 1
-                        return direct_rows
-                    atoms = extract_3stage_with_retry(
+            document_tasks.append(
+                {
+                    "source_document": source_document,
+                    "source_file": source_file,
+                    "document_hash": document_hash,
+                    "chunk_index": chunk_index,
+                    "chunk_count": len(deduped_chunk_records),
+                    "chunk": chunk,
+                    "chunk_hash": chunk_hash,
+                    "chunk_key": chunk_key,
+                    "chunk_record": chunk_record,
+                    "started_at": chunk_started_at,
+                    "sequence": attempted_new_chunks,
+                }
+            )
+
+        def run_model_task(task: dict[str, object]) -> list[dict[str, object]]:
+            chunk = str(task["chunk"])
+            source_file_for_task = str(task["source_file"])
+
+            def run_model_extraction() -> list[dict[str, object]]:
+                if extraction_mode == "direct":
+                    return direct_extractor(
                         chunk,
-                        source_file,
-                        entity_dict,
+                        source_file_for_task,
                         model=model,
                         max_retries=max_retries,
                         request_timeout=request_timeout,
                         api_config=api_config,
                     )
-                    staged_rows, global_counter = flatten_atom_rows(atoms, global_counter)
-                    return staged_rows
+                return extract_3stage_with_retry(
+                    chunk,
+                    source_file_for_task,
+                    entity_dict,
+                    model=model,
+                    max_retries=max_retries,
+                    request_timeout=request_timeout,
+                    api_config=api_config,
+                )
 
-                atom_rows = run_with_optional_timeout(run_model_extraction, timeout_seconds=chunk_timeout)
-                for atom_row in atom_rows:
+            return run_with_optional_timeout(run_model_extraction, timeout_seconds=chunk_timeout)
+
+        def finish_model_task(
+            task: dict[str, object],
+            atom_rows: list[dict[str, object]] | None = None,
+            error: Exception | None = None,
+        ) -> None:
+            nonlocal global_counter, emitted_row_count
+            chunk = str(task["chunk"])
+            chunk_record = dict(task["chunk_record"])
+            chunk_hash = str(task["chunk_hash"])
+            chunk_index = int(task["chunk_index"])
+            chunk_key = task["chunk_key"]
+            source_document_for_task = str(task["source_document"])
+            source_file_for_task = str(task["source_file"])
+            document_hash_for_task = str(task["document_hash"])
+            batch_rows: list[dict[str, object]] = []
+            if error is not None:
+                batch_rows.append(
+                    build_chunk_error_row(
+                        rows_seen=emitted_row_count,
+                        source_document=source_document_for_task,
+                        source_file=source_file_for_task,
+                        document_hash=document_hash_for_task,
+                        chunk_index=chunk_index,
+                        chunk_hash=chunk_hash,
+                        content_original=chunk,
+                        chunk_meta=chunk_record,
+                        exc=error,
+                    )
+                )
+            else:
+                extracted_rows = atom_rows or []
+                if extraction_mode == "staged":
+                    staged_rows, global_counter = flatten_atom_rows(extracted_rows, global_counter)
+                    extracted_rows = staged_rows
+                else:
+                    for direct_row in extracted_rows:
+                        direct_row.setdefault("atom_id", f"DIRECT-{global_counter:05d}")
+                        global_counter += 1
+                for atom_row in extracted_rows:
                     batch_rows.append(
                         normalize_atom_row(
                             atom_row,
-                            source_file=source_file,
-                            document_hash=document_hash,
+                            source_file=source_file_for_task,
+                            document_hash=document_hash_for_task,
                             chunk_index=chunk_index,
                             chunk_hash=chunk_hash,
                             content_original=chunk,
@@ -611,10 +710,10 @@ def extract_documents(
                 if not batch_rows:
                     batch_rows.append(
                         build_empty_atom_row(
-                            atom_id=f"EMPTY-{len(rows) + 1:05d}",
-                            source_document=source_document,
-                            source_file=source_file,
-                            document_hash=document_hash,
+                            atom_id=f"EMPTY-{emitted_row_count + 1:05d}",
+                            source_document=source_document_for_task,
+                            source_file=source_file_for_task,
+                            document_hash=document_hash_for_task,
                             chunk_index=chunk_index,
                             chunk_hash=chunk_hash,
                             content_original=chunk,
@@ -628,43 +727,52 @@ def extract_documents(
                             extraction_status="no_atoms",
                         )
                     )
-            except Exception as exc:
-                batch_rows.append(
-                    build_empty_atom_row(
-                        atom_id=f"ERR-{len(rows) + 1:05d}",
-                        source_document=source_document,
-                        source_file=source_file,
-                        document_hash=document_hash,
-                        chunk_index=chunk_index,
-                        chunk_hash=chunk_hash,
-                        content_original=chunk,
-                        structure_level=str(chunk_record.get("structure_level", "") or ""),
-                        structure_path=str(chunk_record.get("structure_path", "") or ""),
-                        chapter_title=str(chunk_record.get("chapter_title", "") or ""),
-                        section_title=str(chunk_record.get("section_title", "") or ""),
-                        article_reference=str(chunk_record.get("article_reference", "") or ""),
-                        clause_index=str(chunk_record.get("clause_index", "") or ""),
-                        item_index=str(chunk_record.get("item_index", "") or ""),
-                        extraction_status="error",
-                        error=f"{type(exc).__name__}: {exc}",
-                    )
-                )
             if stream_jsonl and output_path:
                 append_rows_jsonl(batch_rows, output_path)
                 completed_chunk_keys.add(chunk_key)
             else:
                 rows.extend(batch_rows)
-            attempted_new_chunks += 1
-            status_summary = {}
-            for row in batch_rows:
-                status = str(row.get("extraction_status", "") or "")
-                status_summary[status] = status_summary.get(status, 0) + 1
-            elapsed = time.monotonic() - chunk_started_at
+            emitted_row_count += len(batch_rows)
+            elapsed = time.monotonic() - float(task["started_at"])
             print(
-                f"[chunk] done document={source_file} chunk={chunk_index}/{len(deduped_chunk_records)} "
-                f"rows={len(batch_rows)} statuses={status_summary} elapsed_sec={elapsed:.1f}",
+                f"[chunk] done document={source_file_for_task} chunk={chunk_index}/{int(task['chunk_count'])} "
+                f"rows={len(batch_rows)} statuses={summarize_statuses(batch_rows)} elapsed_sec={elapsed:.1f}",
                 flush=True,
             )
+
+        if document_tasks:
+            if worker_count <= 1 or len(document_tasks) == 1:
+                for task in document_tasks:
+                    try:
+                        finish_model_task(task, atom_rows=run_model_task(task))
+                    except Exception as exc:
+                        finish_model_task(task, error=exc)
+            else:
+                active_workers = min(worker_count, len(document_tasks))
+                with ThreadPoolExecutor(max_workers=active_workers) as executor:
+                    future_to_task = {executor.submit(run_model_task, task): task for task in document_tasks}
+                    if stream_jsonl and output_path:
+                        for future in as_completed(future_to_task):
+                            task = future_to_task[future]
+                            try:
+                                finish_model_task(task, atom_rows=future.result())
+                            except Exception as exc:
+                                finish_model_task(task, error=exc)
+                    else:
+                        task_results: dict[int, tuple[list[dict[str, object]] | None, Exception | None]] = {}
+                        for future in as_completed(future_to_task):
+                            task = future_to_task[future]
+                            sequence = int(task["sequence"])
+                            try:
+                                task_results[sequence] = (future.result(), None)
+                            except Exception as exc:
+                                task_results[sequence] = (None, exc)
+                        for task in sorted(document_tasks, key=lambda item: int(item["sequence"])):
+                            atom_rows, error = task_results[int(task["sequence"])]
+                            finish_model_task(task, atom_rows=atom_rows, error=error)
+
+        if stop_after_document:
+            return rows
 
     return rows
 
@@ -702,6 +810,12 @@ def build_parser() -> argparse.ArgumentParser:
         type=int,
         default=0,
         help="Process at most this many not-yet-completed chunks in this run. 0 means no limit.",
+    )
+    parser.add_argument(
+        "--max-workers",
+        type=int,
+        default=1,
+        help="Concurrent chunk extraction workers. Keep 1 for serial mode; increase based on API rate limits.",
     )
     parser.add_argument("--max-retries", type=int, default=3, help="Retry count per chunk extraction.")
     parser.add_argument("--qwen-timeout", type=int, default=600, help="Timeout seconds for each Qwen API call.")
@@ -754,6 +868,7 @@ def main(argv: list[str] | None = None) -> Path:
         model=selected_model,
         max_chunks_per_doc=args.max_chunks_per_doc,
         max_new_chunks=args.max_new_chunks,
+        max_workers=args.max_workers,
         max_retries=args.max_retries,
         request_timeout=args.qwen_timeout,
         chunk_timeout=args.chunk_timeout,

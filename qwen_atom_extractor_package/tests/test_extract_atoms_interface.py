@@ -196,6 +196,8 @@ class ExtractAtomsInterfaceTest(unittest.TestCase):
                 "45",
                 "--max-new-chunks",
                 "2",
+                "--max-workers",
+                "4",
                 "--resume",
                 "--skip-errors",
                 "--stream-jsonl",
@@ -208,6 +210,7 @@ class ExtractAtomsInterfaceTest(unittest.TestCase):
         self.assertEqual(args.max_retries, 1)
         self.assertEqual(args.chunk_timeout, 45)
         self.assertEqual(args.max_new_chunks, 2)
+        self.assertEqual(args.max_workers, 4)
         self.assertTrue(args.resume)
         self.assertTrue(args.skip_errors)
         self.assertTrue(args.stream_jsonl)
@@ -284,6 +287,86 @@ class ExtractAtomsInterfaceTest(unittest.TestCase):
         self.assertEqual(len(rows), 1)
         self.assertEqual(rows[0]["extraction_status"], "error")
         self.assertIn("timed out", rows[0]["error"])
+
+    def test_extract_documents_parallel_direct_mode_processes_chunks_concurrently(self):
+        with TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            source = root / "regulation.docx"
+            source.write_text("not a real docx", encoding="utf-8")
+
+            def slow_direct_extractor(chunk, source_file, **kwargs):
+                time.sleep(0.2)
+                return [
+                    {
+                        "source_document": "regulation",
+                        "rule_type": "OBL_MANDATORY",
+                        "relation_type": "DEFAULT",
+                        "who": "bank",
+                        "what": chunk,
+                        "when": "monthly",
+                        "where": "system",
+                        "how": "submit data",
+                        "content_original": chunk,
+                    }
+                ]
+
+            started_at = time.monotonic()
+            rows = extract_atoms.extract_documents(
+                documents=[source],
+                dry_run=False,
+                extraction_mode="direct",
+                structured_chunk_loader=lambda _: [
+                    {"content": "chunk 1", "chunk_hash": "hash-1"},
+                    {"content": "chunk 2", "chunk_hash": "hash-2"},
+                    {"content": "chunk 3", "chunk_hash": "hash-3"},
+                    {"content": "chunk 4", "chunk_hash": "hash-4"},
+                ],
+                direct_extractor=slow_direct_extractor,
+                max_workers=4,
+            )
+            elapsed = time.monotonic() - started_at
+
+        self.assertEqual(len(rows), 4)
+        self.assertLess(elapsed, 0.5)
+        self.assertEqual(sorted(row["chunk_index"] for row in rows), [1, 2, 3, 4])
+
+    def test_extract_documents_parallel_honors_max_new_chunks(self):
+        with TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            source = root / "regulation.docx"
+            source.write_text("not a real docx", encoding="utf-8")
+
+            def fake_direct_extractor(chunk, source_file, **kwargs):
+                return [
+                    {
+                        "source_document": "regulation",
+                        "rule_type": "OBL_MANDATORY",
+                        "relation_type": "DEFAULT",
+                        "who": "bank",
+                        "what": chunk,
+                        "when": "monthly",
+                        "where": "system",
+                        "how": "submit data",
+                        "content_original": chunk,
+                    }
+                ]
+
+            rows = extract_atoms.extract_documents(
+                documents=[source],
+                dry_run=False,
+                extraction_mode="direct",
+                structured_chunk_loader=lambda _: [
+                    {"content": "chunk 1", "chunk_hash": "hash-1"},
+                    {"content": "chunk 2", "chunk_hash": "hash-2"},
+                    {"content": "chunk 3", "chunk_hash": "hash-3"},
+                ],
+                direct_extractor=fake_direct_extractor,
+                max_new_chunks=2,
+                max_workers=3,
+            )
+
+        self.assertEqual(len(rows), 2)
+        self.assertEqual(sorted(row["chunk_index"] for row in rows), [1, 2])
 
     def test_runtime_extraction_raises_final_qwen_error(self):
         seen_timeouts = []

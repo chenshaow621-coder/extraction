@@ -123,12 +123,32 @@ For long batch runs, JSONL output can be streamed chunk by chunk and resumed:
   --chunk-timeout 900
 ```
 
+For large corpora, run chunk extraction concurrently. Start conservatively and raise `--max-workers` only within your DashScope/Qwen rate limit:
+
+```powershell
+.\venv\Scripts\python.exe -m src.extract_atoms `
+  --input .\input_docs `
+  --output .\outputs\legal_atoms_extracted.jsonl `
+  --format jsonl `
+  --extraction-mode direct `
+  --resume `
+  --stream-jsonl `
+  --max-workers 4 `
+  --max-new-chunks 500 `
+  --max-retries 2 `
+  --qwen-timeout 600 `
+  --chunk-timeout 900
+```
+
+`--max-workers 1` keeps the previous serial behavior. With multiple workers, JSONL rows may be appended in completion order, while `document_hash`, `chunk_hash`, and `chunk_index` preserve provenance for resume and audit.
+
 Useful runtime arguments:
 
 ```text
 --extraction-mode staged|direct
 --exclude-doc-keyword KEYWORD
 --max-new-chunks N
+--max-workers N
 --max-retries N
 --qwen-timeout SECONDS
 --chunk-timeout SECONDS
