@@ -98,7 +98,10 @@ def call_qwen(
     timeout: int = 600,
     api_config: dict[str, Any] | None = None,
 ) -> str:
-    resolved = normalize_api_config(model=model, **(api_config or {}))
+    config = dict(api_config or {})
+    if model:
+        config["model"] = model
+    resolved = normalize_api_config(**config)
     client = build_client(resolved)
     completion = client.chat.completions.create(
         model=resolved["model"],

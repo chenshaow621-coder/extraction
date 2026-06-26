@@ -1,0 +1,20 @@
+﻿# Local secrets and environment files
+.env
+*.env
+qwen.env
+.streamlit/secrets.toml
+
+# Runtime outputs
+outputs/
+data/processed/
+logs/
+temp_cache/
+
+# Python
+__pycache__/
+*.py[cod]
+.pytest_cache/
+venv/
+
+# Office temp files
+~$*

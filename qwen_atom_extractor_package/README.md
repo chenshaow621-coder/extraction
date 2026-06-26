@@ -45,6 +45,14 @@ Dry run parses and chunks documents without calling Qwen. Use it to inspect the 
   --max-chunks-per-doc 5
 ```
 
+## Verification
+
+Run the packaged interface tests from this directory:
+
+```powershell
+.\venv\Scripts\python.exe -m unittest tests.test_extract_atoms_interface -v
+```
+
 ## Chunking Strategy
 
 The extractor uses structure-aware legal text chunking instead of fixed-size word chunking:
@@ -67,11 +75,24 @@ article_reference, clause_index, item_index, chunk_hash
 
 ## Qwen Extraction
 
+By default, the extractor uses the original staged chain:
+
 ```powershell
 .\venv\Scripts\python.exe -m src.extract_atoms `
   --input .\input_docs `
   --output .\outputs\legal_atoms_extracted.jsonl `
   --format jsonl `
+  --qwen-model qwen-plus
+```
+
+For a one-call wide-schema extraction prompt, use direct mode:
+
+```powershell
+.\venv\Scripts\python.exe -m src.extract_atoms `
+  --input .\input_docs `
+  --output .\outputs\legal_atoms_direct.jsonl `
+  --format jsonl `
+  --extraction-mode direct `
   --qwen-model qwen-plus
 ```
 
@@ -85,6 +106,35 @@ You can also pass API options explicitly:
   --qwen-api-key "your_real_key" `
   --qwen-base-url "https://dashscope.aliyuncs.com/compatible-mode/v1" `
   --qwen-model qwen-plus
+```
+
+For long batch runs, JSONL output can be streamed chunk by chunk and resumed:
+
+```powershell
+.\venv\Scripts\python.exe -m src.extract_atoms `
+  --input .\input_docs `
+  --output .\outputs\legal_atoms_extracted.jsonl `
+  --format jsonl `
+  --resume `
+  --stream-jsonl `
+  --max-new-chunks 20 `
+  --max-retries 2 `
+  --qwen-timeout 600 `
+  --chunk-timeout 900
+```
+
+Useful runtime arguments:
+
+```text
+--extraction-mode staged|direct
+--exclude-doc-keyword KEYWORD
+--max-new-chunks N
+--max-retries N
+--qwen-timeout SECONDS
+--chunk-timeout SECONDS
+--resume
+--skip-errors
+--stream-jsonl
 ```
 
 ## Output Schema
